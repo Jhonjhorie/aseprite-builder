@@ -144,6 +144,7 @@ jobs:
         run: |
           echo '# Portable Aseprite configuration' > aseprite.ini
 
+
       - name: Package Aseprite
         working-directory: aseprite/build/bin
         shell: powershell
@@ -151,10 +152,30 @@ jobs:
           $tag = "${{ needs.create-release.outputs.release-tag }}"
           $zip = "Aseprite-$tag-Windows.zip"
 
+          $destination = Join-Path $env:GITHUB_WORKSPACE "aseprite\$zip"
+
+          Write-Host "Creating portable archive..."
+          Write-Host "Destination: $destination"
+
           Compress-Archive `
             -Path ".\*" `
-            -DestinationPath "..\..\..\$zip" `
+            -DestinationPath $destination `
             -Force
+
+          Write-Host "Archive created successfully."
+
+      - name: Verify Release Package
+        shell: powershell
+        run: |
+          $tag = "${{ needs.create-release.outputs.release-tag }}"
+          $zip = "aseprite\Aseprite-$tag-Windows.zip"
+
+          if (!(Test-Path $zip)) {
+            Write-Error "ZIP file not found: $zip"
+            exit 1
+          }
+
+          Get-Item $zip | Format-List Name, Length, FullName
 
       - name: Upload Release Asset
         uses: svenstaro/upload-release-action@v2
@@ -163,3 +184,4 @@ jobs:
           file: aseprite/Aseprite-${{ needs.create-release.outputs.release-tag }}-Windows.zip
           asset_name: Aseprite-${{ needs.create-release.outputs.release-tag }}-Windows.zip
           tag: ${{ needs.create-release.outputs.release-tag }}
+
