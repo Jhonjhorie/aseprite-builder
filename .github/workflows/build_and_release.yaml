@@ -13,8 +13,13 @@ env:
   BUILD_TYPE: Release
 
 jobs:
+
+  # ==========================================
+  # FETCH ASEPRITE RELEASE INFORMATION
+  # ==========================================
+
   fetch-aseprite-info:
-    name: Fetch Aseprite release information
+    name: Fetch Aseprite Release Information
     runs-on: ubuntu-latest
 
     outputs:
@@ -29,6 +34,11 @@ jobs:
           group: aseprite
           repo: aseprite
           match: Aseprite-.*?-Source.zip
+
+
+  # ==========================================
+  # CREATE GITHUB RELEASE
+  # ==========================================
 
   create-release:
     name: Create Release
@@ -54,6 +64,11 @@ jobs:
           skipIfReleaseExists: true
           token: ${{ secrets.GITHUB_TOKEN }}
 
+
+  # ==========================================
+  # BUILD ASEPRITE - WINDOWS ONLY
+  # ==========================================
+
   build-aseprite:
     name: Build Aseprite for Windows
     needs: create-release
@@ -64,17 +79,37 @@ jobs:
       contents: write
 
     steps:
+
+      # ----------------------------------------
+      # CHECKOUT
+      # ----------------------------------------
+
       - name: Checkout repository
         uses: actions/checkout@v4
+
+
+      # ----------------------------------------
+      # INSTALL BUILD TOOLS
+      # ----------------------------------------
 
       - name: Install Build Dependencies
         shell: powershell
         run: |
           choco install ninja -y --no-progress
-          choco install wget -y --no-progress
 
+          $ninja = Get-Command ninja.exe -ErrorAction Stop
+          $ninjaDir = Split-Path $ninja.Source
+
+          Add-Content $env:GITHUB_PATH $ninjaDir
+
+          Write-Host "Ninja installed successfully."
           ninja --version
           cmake --version
+
+
+      # ----------------------------------------
+      # DOWNLOAD ASEPRITE SOURCE
+      # ----------------------------------------
 
       - name: Clone Aseprite
         shell: bash
@@ -82,13 +117,20 @@ jobs:
           git clone --recurse-submodules -j8 https://github.com/aseprite/aseprite.git \
             --branch "${{ needs.create-release.outputs.release-tag }}"
 
-      - name: Download and Extract Skia
+
+      # ----------------------------------------
+      # DOWNLOAD AND EXTRACT SKIA
+      # ----------------------------------------
+
+      - name: Install Skia
         working-directory: aseprite
         shell: powershell
         run: |
           $url = "https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-Windows-Release-x64.zip"
 
-          Invoke-WebRequest -Uri $url -OutFile "Skia-Windows-Release-x64.zip"
+          Invoke-WebRequest `
+            -Uri $url `
+            -OutFile "Skia-Windows-Release-x64.zip"
 
           Expand-Archive `
             -Path "Skia-Windows-Release-x64.zip" `
@@ -97,91 +139,159 @@ jobs:
 
           Write-Host "Skia installation completed."
 
+          if (!(Test-Path "skia\out\Release-x64")) {
+            throw "Skia library directory not found!"
+          }
+
+
+      # ----------------------------------------
+      # CONFIGURE MSVC
+      # ----------------------------------------
+
       - name: Configure MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Configure CMake
+
+      # ----------------------------------------
+      # GENERATE CMAKE BUILD FILES
+      # ----------------------------------------
+
+      - name: Generating Makefiles
         working-directory: aseprite
         shell: bash
         run: |
-          export LAF_BACKEND=skia
-          export ENABLE_SCRIPTING=on
+          export enable_ccache=off
+          export laf_backend=skia
+          export enable_scripting=on
 
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
             -DENABLE_TESTS=OFF \
-            -DENABLE_SCRIPTING=ON \
-            -DENABLE_CCACHE=OFF \
-            -DLAF_BACKEND=skia \
+            -DENABLE_SCRIPTING=$enable_scripting \
+            -DENABLE_CCACHE=$enable_ccache \
+            -DLAF_BACKEND=$laf_backend \
             -DSKIA_DIR="$(cygpath -m "$PWD/skia")" \
-            -DSKIA_LIBRARY_DIR="$(cygpath -m "$PWD/skia/out/Release-x64")" \
-            -DOPENSSL_USE_STATIC_LIBS=ON
+            -DOPENSSL_USE_STATIC_LIBS=ON \
+            -DSKIA_LIBRARY_DIR="$(cygpath -m "$PWD/skia/out/Release-x64")"
 
-      - name: Compile Aseprite
+
+      # ----------------------------------------
+      # COMPILE ASEPRITE
+      # ----------------------------------------
+
+      - name: Compiling
         working-directory: aseprite
         shell: bash
         run: |
           cd build
           ninja
 
-      - name: Clean Build Folder
-        working-directory: aseprite/build/bin
-        shell: bash
-        run: |
-          find . -mindepth 1 \
-            ! \( \
-              -name 'aseprite.exe' \
-              -o -name 'data' \
-              -o -name 'aseprite.ini' \
-            \) \
-            -exec rm -rf {} +
 
-      - name: Create Portable Configuration
-        working-directory: aseprite/build/bin
-        shell: bash
-        run: |
-          echo '# Portable Aseprite configuration' > aseprite.ini
+      # ----------------------------------------
+      # CLEAN BUILD OUTPUT
+      # ----------------------------------------
 
-
-      - name: Package Aseprite
-        working-directory: aseprite/build/bin
+      - name: Clean Up Build Folder
         shell: powershell
         run: |
-          $tag = "${{ needs.create-release.outputs.release-tag }}"
-          $zip = "Aseprite-$tag-Windows.zip"
+          $bin = Join-Path $env:GITHUB_WORKSPACE "aseprite\build\bin"
 
-          $destination = Join-Path $env:GITHUB_WORKSPACE "aseprite\$zip"
-
-          Write-Host "Creating portable archive..."
-          Write-Host "Destination: $destination"
-
-          Compress-Archive `
-            -Path ".\*" `
-            -DestinationPath $destination `
-            -Force
-
-          Write-Host "Archive created successfully."
-
-      - name: Verify Release Package
-        shell: powershell
-        run: |
-          $tag = "${{ needs.create-release.outputs.release-tag }}"
-          $zip = "aseprite\Aseprite-$tag-Windows.zip"
-
-          if (!(Test-Path $zip)) {
-            Write-Error "ZIP file not found: $zip"
-            exit 1
+          if (!(Test-Path "$bin\aseprite.exe")) {
+            throw "Aseprite executable was not generated!"
           }
 
-          Get-Item $zip | Format-List Name, Length, FullName
+          Get-ChildItem $bin -Force |
+            Where-Object {
+              $_.Name -notin @("aseprite.exe", "data")
+            } |
+            Remove-Item -Recurse -Force
+
+          Write-Host "Build folder cleaned."
+
+
+      # ----------------------------------------
+      # CREATE PORTABLE CONFIGURATION
+      # ----------------------------------------
+
+      - name: Make Portable Configuration
+        working-directory: aseprite/build/bin
+        shell: bash
+        run: |
+          echo '# This file is here so Aseprite behaves as a portable program' > aseprite.ini
+
+
+      # ----------------------------------------
+      # CREATE ZIP RELEASE
+      # ----------------------------------------
+
+      - name: Create Release ZIP
+        shell: powershell
+        run: |
+          $tag = "${{ needs.create-release.outputs.release-tag }}"
+
+          $bin = Join-Path $env:GITHUB_WORKSPACE "aseprite\build\bin"
+
+          $zipName = "Aseprite-$tag-Windows.zip"
+
+          $tempZip = Join-Path $env:RUNNER_TEMP $zipName
+
+          $finalZip = Join-Path $bin $zipName
+
+          Write-Host "Creating Aseprite portable ZIP..."
+
+          Compress-Archive `
+            -Path "$bin\*" `
+            -DestinationPath $tempZip `
+            -Force
+
+          Move-Item `
+            -Path $tempZip `
+            -Destination $finalZip `
+            -Force
+
+          Write-Host "ZIP created successfully!"
+
+          Get-Item $finalZip | Format-List FullName, Length
+
+
+      # ----------------------------------------
+      # VERIFY RELEASE ZIP
+      # ----------------------------------------
+
+      - name: Verify Release ZIP
+        shell: powershell
+        run: |
+          $tag = "${{ needs.create-release.outputs.release-tag }}"
+
+          $zip = Join-Path $env:GITHUB_WORKSPACE "aseprite\build\bin\Aseprite-$tag-Windows.zip"
+
+          Write-Host "Checking ZIP:"
+          Write-Host $zip
+
+          if (!(Test-Path $zip)) {
+            throw "Release ZIP does not exist!"
+          }
+
+          $file = Get-Item $zip
+
+          if ($file.Length -eq 0) {
+            throw "Release ZIP is empty!"
+          }
+
+          Write-Host "SUCCESS: ZIP VERIFIED!"
+          Write-Host "Size: $($file.Length) bytes"
+
+
+      # ----------------------------------------
+      # UPLOAD TO GITHUB RELEASE
+      # ----------------------------------------
 
       - name: Upload Release Asset
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: aseprite/Aseprite-${{ needs.create-release.outputs.release-tag }}-Windows.zip
+          file: aseprite/build/bin/Aseprite-${{ needs.create-release.outputs.release-tag }}-Windows.zip
           asset_name: Aseprite-${{ needs.create-release.outputs.release-tag }}-Windows.zip
           tag: ${{ needs.create-release.outputs.release-tag }}
-
